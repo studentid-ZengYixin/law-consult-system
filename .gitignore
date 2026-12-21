@@ -1,0 +1,58 @@
+# ===== Python（后端 law-platform-backend）=====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+develop-eggs/
+dist/
+downloads/
+sdist/
+var/
+wheels/
+*.egg
+.installed.cfg
+
+# 虚拟环境（项目根目录与后端目录都可能存在）
+.venv/
+venv/
+ENV/
+env/
+
+# 环境变量（含密钥，严禁提交）
+.env
+.env.local
+.env.*.local
+
+# 上传文件
+uploads/*
+!uploads/.gitkeep
+
+# 日志与数据库
+*.log
+logs/
+*.db
+*.sqlite
+
+# ===== Node（前端 law-platform-frontend）=====
+node_modules/
+dist/
+.vite/
+*.local
+
+# ===== 测试与缓存 =====
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ===== IDE / 系统 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
