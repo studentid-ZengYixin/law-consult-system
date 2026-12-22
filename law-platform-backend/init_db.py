@@ -16,25 +16,29 @@ from app.models import User, LawyerProfile, ConsultSession, ConsultMessage, Case
 
 
 def create_database_if_not_exists():
-    """预创建数据库：使用PyMySQL直连MySQL服务器，判断数据库是否存在"""
+    """预创建数据库：使用PyMySQL直连MySQL服务器，判断数据库是否存在。
+    连接参数优先读环境变量（Docker 下指向 mysql 服务），缺省回退本地开发默认值。"""
     print('正在检查并创建数据库...')
+    db_name = os.getenv('DB_NAME', 'law_platform')
     try:
         connection = pymysql.connect(
-            host='127.0.0.1',
-            port=3306,
-            user='root',
-            password='123456',
+            host=os.getenv('DB_HOST', '127.0.0.1'),
+            port=int(os.getenv('DB_PORT', '3306')),
+            user=os.getenv('DB_USER', 'root'),
+            password=os.getenv('DB_PASSWORD', '123456'),
             charset='utf8mb4'
         )
         with connection.cursor() as cursor:
-            cursor.execute("SHOW DATABASES LIKE 'law_platform'")
+            cursor.execute("SHOW DATABASES LIKE %s", (db_name,))
             result = cursor.fetchone()
             if not result:
-                cursor.execute("CREATE DATABASE law_platform CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                cursor.execute(
+                    f"CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
                 connection.commit()
-                print('  - 数据库 law_platform 创建成功')
+                print(f'  - 数据库 {db_name} 创建成功')
             else:
-                print('  - 数据库 law_platform 已存在，跳过')
+                print(f'  - 数据库 {db_name} 已存在，跳过')
         connection.close()
         return True
     except Exception as e:
