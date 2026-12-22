@@ -5,7 +5,7 @@
 from datetime import datetime, date
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from sqlalchemy import or_, func
+from sqlalchemy import or_
 from app import db
 from app.models import User, LawyerProfile, ConsultSession, CaseEntrust
 from app.utils.response import Result

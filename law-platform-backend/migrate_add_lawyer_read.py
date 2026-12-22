@@ -3,7 +3,6 @@
 用于标记律师是否已查看委托申请
 """
 from app import create_app, db
-from app.models.contract import CaseEntrust
 
 app = create_app('development')
 

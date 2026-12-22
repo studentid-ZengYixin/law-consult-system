@@ -6,10 +6,9 @@ AI法律问答路由模块
 import os
 import json
 import logging
-import time
 import uuid
 from datetime import datetime
-from flask import Blueprint, request, Response, jsonify, current_app
+from flask import Blueprint, request, Response, current_app
 import requests
 from app import db
 from app.models import AiChatRecord

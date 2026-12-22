@@ -284,6 +284,40 @@ npm run dev
 
 前端服务地址：`http://localhost:5173`
 
+### 方法四：Docker 一键部署（推荐：无需本地装 Python / Node / MySQL）
+
+项目根目录已配好 `docker-compose.yml`，一条命令拉起「MySQL + 后端 gunicorn + 前端 nginx」整套服务，特别适合简历演示或换电脑后快速复现，不用再手动配 ngram 分词、建库、装依赖。
+
+**前提**：本机已安装 Docker Desktop（含 Docker Compose）。
+
+**最省事：直接双击项目根目录的 `start-docker.bat` 启动、`stop-docker.bat` 停止。** 等价于下面的命令：
+
+```bash
+# 在项目根目录执行
+docker compose up -d --build
+```
+
+首次构建会拉取基础镜像并安装依赖，完成后自动：
+1. 启动 MySQL 8.0 容器（已内置 `ngram_token_size=2`，无需手动配）
+2. 后端容器启动时自动执行 `init_db.py`（建库、建表、灌测试数据、建 FULLTEXT 索引，幂等可重复跑）
+3. 前端构建产物交给 nginx 托管，并反代 `/api` 与 `/uploads` 到后端
+
+**访问地址**：`http://localhost/`（前后端同源，已打通 AI 问答的 SSE 流式输出）
+
+**常用命令：**
+```bash
+docker compose ps            # 查看容器状态（law-mysql / law-backend / law-frontend）
+docker compose logs -f backend   # 看后端日志（含 init_db 结果与接口路由清单）
+docker compose down          # 停止并移除容器（数据卷保留，重起数据不丢）
+docker compose down -v       # 连同 MySQL 数据卷一起删（重置数据库）
+```
+
+**几个说明：**
+- 后端 `LLM_API_KEY` 通过 `docker-compose.yml` 的 `env_file` 注入 `law-platform-backend/.env`；`.dockerignore` 已把 `.env` 排除，密钥不会打进镜像。
+- 国内构建时后端 pip 走清华镜像、前端 npm 走 npmmirror（已在 Dockerfile 配好）；海外环境可去掉 `-i` 参数。
+- 容器内后端用 gunicorn（2 worker、gthread、120s 超时）承载；nginx 对 `/api/ai/` 关闭缓冲、300s 读超时，保证 SSE 流式输出不断。
+- 生产建议：`SECRET_KEY` / `JWT_SECRET_KEY` / 数据库密码改用随机强值，别用默认值。
+
 ### FULLTEXT 索引说明
 
 系统会在以下时机自动创建 FULLTEXT 索引：
@@ -319,12 +353,7 @@ law-consult-system/
 ├── .venv/                       # Python 虚拟环境
 ├── .vscode/
 │   └── tasks.json              # VS Code 任务配置
-├── uploads/                    # 上传文件目录
-│   ├── ai_chat/                # AI问答上传文件
-│   ├── consult/                # 咨询消息文件
-│   ├── contract/               # 合同文件
-│   └── avatar/                 # 用户头像
-├── start.bat                   # 一键启动脚本
+├── start.bat                   # 一键启动脚本（本地开发模式）
 ├── stop.bat                    # 一键停止脚本
 ├── README.md                   # 项目总览文档
 │
@@ -374,8 +403,6 @@ law-consult-system/
     │   │   └── index.js       # 路由配置与权限守卫
     │   ├── store/             # 状态管理
     │   │   └── user.js        # 用户状态 Pinia 仓库
-    │   ├── utils/             # 工具函数
-    │   │   └── index.js       # 通用工具方法
     │   └── views/             # 页面组件
     │       ├── Login.vue      # 登录页
     │       ├── Register.vue   # 注册页
@@ -384,19 +411,17 @@ law-consult-system/
     │       ├── AiChat.vue     # AI法律问答
     │       ├── LawyerList.vue # 律师列表
     │       ├── LawyerDetail.vue # 律师详情
-    │       ├── Consult.vue    # 咨询会话列表
-    │       ├── ConsultChat.vue # 咨询聊天页面
+    │       ├── Consult.vue    # 咨询会话（列表 + 聊天）
     │       ├── CaseSearch.vue # 判例检索
+    │       ├── CaseSimilar.vue # 案情相似判例匹配
     │       ├── LegalKnowledge.vue # 法律知识库
     │       ├── Contract.vue   # 案件委托与合同管理
-    │       ├── EntrustList.vue # 委托列表
     │       ├── EntrustProgress.vue # 委托进展提醒
     │       ├── RunningCaseManage.vue # 在办案件管理
     │       ├── IncomeStatistics.vue # 收益统计（律师）
     │       ├── UserCenter.vue # 个人中心
-    │       ├── UserProfile.vue # 用户资料编辑
     │       ├── Stats.vue      # 数据统计（管理员）
-    │       └── AdminDashboard.vue # 管理员仪表盘
+    │       └── AdminConsult.vue # 咨询会话管理（管理员）
     ├── package.json
     ├── vite.config.js
     └── README.md              # 前端详细文档
@@ -637,6 +662,22 @@ data: {"content": "", "status": "completed", "sources": [...], "file_paths": [..
 - 数据库 ER 图：[docs/系统全局ER图.md](./docs/系统全局ER图.md)
 
 ## 更新日志
+
+### v3.5.1 - 清理冗余文件与死代码
+
+- 🧹 删除前端 5 个从未被路由引用的旧版视图（`AdminDashboard.vue` / `ConsultChat.vue` / `ConsultList.vue` / `EntrustList.vue` / `UserProfile.vue`）及空文件 `src/utils/index.js`；同步修正根 README / 前端 README 的项目结构清单
+- 🧹 删除根目录遗留的 `.env`（空 Key、无代码读取）与 `uploads/`（后端实际读写 `law-platform-backend/uploads/`）
+- 🧹 删除后端模型 `AiChatRecord.to_dict()`（全项目零调用）及各文件中的 13 处未使用 import；清理 `__pycache__` / `.pytest_cache` 缓存目录
+- ✅ 清理后 pytest 59 项全过、前端 `vite build` 通过、Docker 镜像重建运行正常，功能零影响
+
+### v3.5.0 - Docker 容器化部署
+
+- 🐳 新增完整 Docker 打包：根目录 `docker-compose.yml`（MySQL 8.0 + 后端 + 前端 nginx），后端/前端各自 `Dockerfile` + `.dockerignore`
+- 🐳 后端容器启动自动跑 `init_db.py`（建库建表灌数据建 FULLTEXT 索引），`init_db.py` 数据库连接参数化（读 `DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME`）
+- 🐳 新增 `wsgi.py` 生产入口（gunicorn 2 worker / gthread / 120s 超时），nginx 反代 `/api`、`/uploads`，并对 `/api/ai/` 关闭缓冲保 SSE 流式
+- 🐳 MySQL 容器内置 `ngram_token_size=2`，前端 nginx 容器做 SPA 路由回退 + 前后端同源
+- 🐳 国内构建镜像源：后端 pip 走清华镜像、前端 npm 走 npmmirror（已在 Dockerfile 配好）
+- ✅ 本地实测通过：前端页面 200、登录发 token、带 token 访问受保护接口 200、未登录 401
 
 ### v3.4.0 - 性能与工程质量优化（N+1 / 配置收编 / 日志）
 

@@ -17,7 +17,6 @@
     python scripts/eval_similarity.py --top 15 --out docs/评测报告.md
 """
 import argparse
-import json
 import math
 import os
 import random

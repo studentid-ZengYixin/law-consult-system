@@ -101,8 +101,6 @@ law-platform-frontend/
     │   └── index.js          # 路由配置与权限守卫
     ├── store/
     │   └── user.js           # 用户状态 Pinia 仓库
-    ├── utils/
-    │   └── index.js          # 通用工具方法
     └── views/
         ├── Login.vue          # 登录页
         ├── Register.vue       # 注册页
@@ -111,19 +109,17 @@ law-platform-frontend/
         ├── AiChat.vue         # AI法律问答（支持文件上传）
         ├── LawyerList.vue     # 律师列表
         ├── LawyerDetail.vue   # 律师详情
-        ├── ConsultList.vue    # 咨询会话列表
-        ├── ConsultChat.vue    # 咨询聊天页面
+        ├── Consult.vue        # 咨询会话（列表 + 聊天）
         ├── CaseSearch.vue     # 判例检索
+        ├── CaseSimilar.vue    # 案情相似判例匹配
         ├── LegalKnowledge.vue # 法律知识库
         ├── Contract.vue       # 案件委托与合同管理
-        ├── EntrustList.vue    # 委托列表
         ├── EntrustProgress.vue # 委托进展提醒
         ├── RunningCaseManage.vue # 在办案件管理
         ├── IncomeStatistics.vue # 收益统计（律师）
         ├── UserCenter.vue     # 个人中心
-        ├── UserProfile.vue    # 用户资料编辑
         ├── Stats.vue          # 数据统计（管理员）
-        └── AdminDashboard.vue # 管理员仪表盘
+        └── AdminConsult.vue   # 咨询会话管理（管理员）
 ```
 
 ## 六、页面路由

@@ -9,7 +9,6 @@
     前端两条分支行为一致，不会破坏既有逻辑。
 """
 import traceback
-from flask import jsonify
 from flask_jwt_extended.exceptions import NoAuthorizationError, JWTDecodeError, WrongTokenError
 from werkzeug.exceptions import NotFound, MethodNotAllowed, InternalServerError
 from app.utils.response import Result

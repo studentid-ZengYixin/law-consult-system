@@ -1,6 +1,5 @@
 """限流器单测：滑动窗口计数、过期回收、并发安全、重试时间"""
 import threading
-import time
 
 from app.utils.rate_limit import MemoryLimiter, NoopLimiter
 

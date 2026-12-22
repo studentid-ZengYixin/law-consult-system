@@ -2,7 +2,7 @@
 AI聊天记录数据模型
 """
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Text, DateTime
+from sqlalchemy import Integer, String, Text, DateTime
 from app import db
 
 
@@ -21,21 +21,3 @@ class AiChatRecord(db.Model):
     content = db.Column(Text, nullable=False, comment='对话文本')
     file_paths = db.Column(Text, nullable=True, comment='上传文件路径JSON数组')
     create_time = db.Column(DateTime, default=datetime.now, comment='对话创建时间')
-
-    def to_dict(self):
-        file_paths_list = []
-        if self.file_paths:
-            import json
-            try:
-                file_paths_list = json.loads(self.file_paths)
-            except:
-                file_paths_list = []
-        
-        return {
-            'id': self.id,
-            'user_id': self.user_id,
-            'role': self.role,
-            'content': self.content,
-            'file_paths': file_paths_list,
-            'create_time': self.create_time.strftime('%Y-%m-%d %H:%M:%S') if self.create_time else None
-        }

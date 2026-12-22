@@ -1,5 +1,4 @@
 """认证与权限测试：登录校验、JWT 角色 RBAC、限流响应、未登录拦截"""
-import pytest
 
 
 def test_login_success_and_role_mismatch(client):

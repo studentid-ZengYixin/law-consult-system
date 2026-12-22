@@ -11,7 +11,7 @@
 """
 from datetime import datetime
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, LargeBinary, UniqueConstraint, Index
+from sqlalchemy import Column, Integer, String, DateTime, LargeBinary, UniqueConstraint, Index
 
 from app import db
 

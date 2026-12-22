@@ -2,7 +2,7 @@
 法律判例和知识库数据模型
 包含LegalCase法律判例表和LegalKnowledge法律知识智能检索表
 """
-from datetime import datetime, date
+from datetime import datetime
 from sqlalchemy import Column, Integer, String, Text, DateTime, Date
 from app import db
 

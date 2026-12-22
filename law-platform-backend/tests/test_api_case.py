@@ -1,5 +1,4 @@
 """判例检索接口测试：类型列表、全文检索降级、相似推荐打分、知识库"""
-import pytest
 
 
 def test_case_types(client):
