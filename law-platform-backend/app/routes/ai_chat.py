@@ -236,17 +236,18 @@ def keyword_search(query, top_n=3):
     """
     关键词召回：MySQL FULLTEXT（ngram 分词）
 
+    召回部分走统一召回层 retrieval_service（与搜索栏相似推荐共用同一份联合 MATCH
+    写法与降级逻辑），本函数只负责把原始 ft_score 映射到 0.5~0.9 并组装成 RAG 上下文项。
+    分数映射属于排序层处理，不放在召回层。
+
     修复记录：
         旧实现用 LegalCase.facts.match(q) | LegalCase.judgment.match(q)，
         SQLAlchemy 会生成两个独立的 MATCH(facts) / MATCH(judgment) 子句，
         而实际索引是 (facts, judgment) 联合 FULLTEXT 索引，MySQL 直接报
         1191 Can't find FULLTEXT index matching the column list，
         异常被 except 吞掉后关键词召回长期为空。
-        这里改为手写 MATCH(facts, judgment) AGAINST(...) 联合匹配；
-        索引缺失（如 sqlite 测试库）时降级为 LIKE 模糊匹配。
     """
-    from sqlalchemy import or_, text
-    from app.models import LegalCase, LegalKnowledge
+    from app.services.retrieval_service import recall_cases, recall_knowledge
 
     results = []
 
@@ -260,83 +261,30 @@ def keyword_search(query, top_n=3):
             return 0.5
         return round(min(0.9, 0.5 + ft / (ft + 10) * 0.4), 4)
 
-    try:
-        rows = db.session.execute(text("""
-            SELECT id, case_number, title, case_type, facts,
-                   MATCH(facts, judgment) AGAINST(:q) AS ft_score
-            FROM legal_case
-            WHERE MATCH(facts, judgment) AGAINST(:q)
-            ORDER BY ft_score DESC
-            LIMIT :limit
-        """), {'q': query, 'limit': top_n}).fetchall()
+    # 判例召回：字段顺序见 retrieval_service.CASE_FIELDS
+    for row in recall_cases(query, limit=top_n):
+        results.append({
+            'type': '判例',
+            'id': row[0],
+            'title': row[2],
+            'case_number': row[1],
+            'case_type': row[3],
+            'content': (row[6] or '')[:300],
+            'similarity': _ft_to_similarity(row[10]),
+        })
 
-        for row in rows:
-            results.append({
-                'type': '判例',
-                'id': row[0],
-                'title': row[2],
-                'case_number': row[1],
-                'case_type': row[3],
-                'content': (row[4] or '')[:300],
-                'similarity': _ft_to_similarity(row[5]),
-            })
+    # 知识召回：字段顺序见 retrieval_service.KNOWLEDGE_FIELDS
+    for row in recall_knowledge(query, limit=top_n):
+        results.append({
+            'type': '法律知识',
+            'id': row[0],
+            'title': row[1],
+            'category': row[2],
+            'content': (row[3] or '')[:300],
+            'similarity': _ft_to_similarity(row[4]),
+        })
 
-        knowledge_rows = db.session.execute(text("""
-            SELECT id, title, category, content,
-                   MATCH(title, content) AGAINST(:q) AS ft_score
-            FROM legal_knowledge
-            WHERE MATCH(title, content) AGAINST(:q)
-            ORDER BY ft_score DESC
-            LIMIT :limit
-        """), {'q': query, 'limit': top_n}).fetchall()
-
-        for row in knowledge_rows:
-            results.append({
-                'type': '法律知识',
-                'id': row[0],
-                'title': row[1],
-                'category': row[2],
-                'content': (row[3] or '')[:300],
-                'similarity': _ft_to_similarity(row[4]),
-            })
-
-        return results
-
-    except Exception as exc:
-        # 索引不可用（sqlite / 未建索引）时降级为 LIKE 匹配，保证 RAG 不至于完全没有依据
-        logger.warning('FULLTEXT 关键词召回不可用，降级为 LIKE 匹配: %s', str(exc)[:160])
-        db.session.rollback()
-        keyword = query.strip()[:20]
-        if not keyword:
-            return []
-
-        like = f'%{keyword}%'
-        for case in LegalCase.query.filter(
-            or_(LegalCase.title.like(like), LegalCase.facts.like(like))
-        ).limit(top_n).all():
-            results.append({
-                'type': '判例',
-                'id': case.id,
-                'title': case.title,
-                'case_number': case.case_number,
-                'case_type': case.case_type,
-                'content': (case.facts or '')[:300],
-                'similarity': 0.6,
-            })
-
-        for knowledge in LegalKnowledge.query.filter(
-            or_(LegalKnowledge.title.like(like), LegalKnowledge.content.like(like))
-        ).limit(top_n).all():
-            results.append({
-                'type': '法律知识',
-                'id': knowledge.id,
-                'title': knowledge.title,
-                'category': knowledge.category,
-                'content': (knowledge.content or '')[:300],
-                'similarity': 0.6,
-            })
-
-        return results
+    return results
 
 
 def build_rag_context(query):

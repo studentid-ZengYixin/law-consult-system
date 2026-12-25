@@ -89,6 +89,30 @@ def get_rough_top_k():
 
 
 # ==================== 接口1：获取案件类型列表 ====================
+def extract_legal_terms(text, max_terms=10):
+    """
+    从法律词库提取出现在文本中的术语，把长问句压缩成检索关键词。
+
+    原逻辑内联在相似推荐接口里，抽成独立函数后可作为 preprocess 参数传给统一召回层。
+    短文本（<=10 字）或未命中任何术语时返回空串，由召回层回退到原文查询。
+    """
+    if not text or len(text) <= 10:
+        return ''
+    matched = []
+    for category_keywords in LEGAL_KEYWORDS.values():
+        for kw in category_keywords:
+            if kw in text:
+                matched.append(kw)
+    # 去重并保序
+    seen = set()
+    unique = []
+    for kw in matched:
+        if kw not in seen:
+            seen.add(kw)
+            unique.append(kw)
+    return ' '.join(unique[:max_terms])
+
+
 @case_bp.route('/types', methods=['GET'])
 def get_case_types():
     """
@@ -423,89 +447,18 @@ def recommend_similar_cases():
     if not content:
         return Result.error(msg='案情描述不能为空', code=400)
 
-    # ===== 阶段1：粗筛（使用 FULLTEXT 全文检索快速筛选） =====
-    try:
-        rough_rows = []
-        
-        # 确定查询内容：长文本提取关键词，短文本直接使用
-        query_content = content
-        if len(content) > 10:
-            # 从法律关键词库中提取匹配的关键词
-            matched_keywords = []
-            for category_keywords in LEGAL_KEYWORDS.values():
-                for kw in category_keywords:
-                    if kw in content:
-                        matched_keywords.append(kw)
-            
-            # 如果提取到关键词，用关键词进行查询
-            if matched_keywords:
-                # 取前10个关键词用空格连接
-                query_content = ' '.join(matched_keywords[:10])
-        
-        # FULLTEXT 粗筛：优先筛选出相关性最高的 TOP K 条（K 可配置，默认 100）
-        rough_top_k = get_rough_top_k()
-        rough_sql = """
-            SELECT id, case_number, title, case_type, court, judgment_date,
-                   facts, judgment, legal_basis, create_time,
-                   MATCH(facts, judgment) AGAINST(:content) as ft_score
-            FROM legal_case
-            WHERE MATCH(facts, judgment) AGAINST(:content)
-        """
-        rough_params = {'content': query_content}
+    # ===== 阶段1：全文召回（统一召回层，与 AI 问答共用同一份 SQL 与降级逻辑） =====
+    # 差异通过参数保留：搜索栏传法律术语预处理（preprocess）+ 候选池补齐（fill_to_limit），
+    # RAG 侧传原文查询且不补齐。SQL 与降级行为跟历史实现一致。
+    from app.services.retrieval_service import recall_cases
 
-        if case_type:
-            rough_sql += " AND case_type = :case_type"
-            rough_params['case_type'] = case_type
-
-        rough_sql += " ORDER BY ft_score DESC LIMIT :rough_limit"
-        rough_params['rough_limit'] = rough_top_k
-
-        rough_result = db.session.execute(text(rough_sql), rough_params)
-        rough_rows = list(rough_result.fetchall())
-
-        # 如果 FULLTEXT 结果不足 K 条，补充查询其他记录
-        if len(rough_rows) < rough_top_k:
-            # 获取已粗筛的 ID
-            rough_ids = [row[0] for row in rough_rows]
-            
-            # 补充查询（非 FULLTEXT 匹配但按 ID 倒序）
-            supplement_sql = """
-                SELECT id, case_number, title, case_type, court, judgment_date,
-                       facts, judgment, legal_basis, create_time, 0 as ft_score
-                FROM legal_case
-                WHERE id NOT IN :rough_ids
-            """
-            supplement_params = {'rough_ids': tuple(rough_ids) if rough_ids else (0,)}
-
-            if case_type:
-                supplement_sql += " AND case_type = :case_type"
-                supplement_params['case_type'] = case_type
-
-            supplement_sql += " ORDER BY id DESC LIMIT :limit"
-            supplement_params['limit'] = rough_top_k - len(rough_rows)
-
-            supplement_result = db.session.execute(text(supplement_sql), supplement_params)
-            supplement_rows = supplement_result.fetchall()
-
-            rough_rows = rough_rows + list(supplement_rows)
-
-    except Exception as e:
-        # FULLTEXT 索引未创建时，降级为全表查询
-        import logging
-        logging.warning(f"FULLTEXT 粗筛失败，降级为全表查询: {str(e)}")
-        
-        query = LegalCase.query
-        if case_type:
-            query = query.filter_by(case_type=case_type)
-        cases_all = query.all()
-
-        rough_rows = []
-        for case in cases_all:
-            rough_rows.append((
-                case.id, case.case_number, case.title, case.case_type, case.court,
-                case.judgment_date, case.facts, case.judgment, case.legal_basis,
-                case.create_time, 0
-            ))
+    rough_rows = recall_cases(
+        content,
+        case_type=case_type,
+        limit=get_rough_top_k(),
+        fill_to_limit=True,
+        preprocess=extract_legal_terms,
+    )
 
     if not rough_rows:
         return Result.success(data=[], msg='暂无判例数据')
