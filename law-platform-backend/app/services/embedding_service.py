@@ -22,6 +22,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,12 @@ DEFAULT_LOCAL_THRESHOLD = 0.12
 DEFAULT_REMOTE_THRESHOLD = 0.5
 MATRIX_CACHE_TTL = 300
 PURE_PYTHON_MAX_DOCS = 20000
+
+# 分块参数：低于 min_len 的文档整篇一块，避免把短文本切碎破坏语义
+DEFAULT_CHUNK_MIN_LEN = 400
+DEFAULT_CHUNK_SIZE = 300
+DEFAULT_CHUNK_OVERLAP = 50
+_SENTENCE_SPLIT = re.compile(r'(?<=[。；！？!?;])')
 
 
 class EmbeddingError(Exception):
@@ -73,6 +80,79 @@ def _l2_normalize(vec):
     if norm == 0:
         return vec
     return [v / norm for v in vec]
+
+
+def split_into_chunks(text, min_len=None, size=None, overlap=None):
+    """
+    自适应分块
+
+    策略（按顺序）：
+        1. 空文本返回空列表；
+        2. 长度不超过 min_len 的文档整篇作为 1 块
+           —— 法律判例的事实描述通常只有百字，切分会直接破坏语义完整性，
+              这里不做「为了切而切」；
+        3. 否则先按段落切，仍超过 size 的段落再按句末标点切；
+        4. 相邻块之间保留 overlap 字符，缓解跨块语义割裂。
+
+    :return: [chunk_text, ...]
+    """
+    text = (text or '').strip()
+    if not text:
+        return []
+
+    min_len = DEFAULT_CHUNK_MIN_LEN if min_len is None else int(min_len)
+    size = DEFAULT_CHUNK_SIZE if size is None else int(size)
+    overlap = DEFAULT_CHUNK_OVERLAP if overlap is None else int(overlap)
+
+    if len(text) <= min_len:
+        return [text]
+
+    # 第一步：展开成不超过 size 的语义单元（段落优先，超长段落按句切）
+    units = []
+    for paragraph in re.split(r'\n\s*\n', text):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if len(paragraph) <= size:
+            units.append(paragraph)
+            continue
+        buf = ''
+        for sentence in _SENTENCE_SPLIT.split(paragraph):
+            if not sentence.strip():
+                continue
+            if len(buf) + len(sentence) <= size:
+                buf += sentence
+            else:
+                if buf:
+                    units.append(buf)
+                buf = sentence
+        if buf:
+            units.append(buf)
+
+    # 第二步：贪心合并相邻单元，尽量接近 size，减少碎片块
+    chunks = []
+    buf = ''
+    for unit in units:
+        if not buf:
+            buf = unit
+        elif len(buf) + len(unit) <= size:
+            buf += unit
+        else:
+            chunks.append(buf)
+            buf = unit
+    if buf:
+        chunks.append(buf)
+
+    # 第三步：补 overlap
+    if overlap > 0 and len(chunks) > 1:
+        merged = [chunks[0]]
+        for i in range(1, len(chunks)):
+            prev = chunks[i - 1]
+            tail = prev[-overlap:] if len(prev) > overlap else prev
+            merged.append(tail + chunks[i])
+        chunks = merged
+
+    return chunks
 
 
 class LocalHashingProvider:
@@ -271,9 +351,66 @@ def text_hash(text):
 _READY_ENGINES = set()
 
 
+def _migrate_to_chunk_schema():
+    """
+    把 v1（文档级）表结构迁移到 v2（chunk 级），幂等。
+
+    只在表已存在且缺列时执行 ALTER；全新库由 create(checkfirst=True) 直接建成新结构。
+    """
+    from sqlalchemy import inspect, text
+
+    insp = inspect(db.engine)
+    if 'doc_embedding' not in insp.get_table_names():
+        return False
+
+    columns = {col['name'] for col in insp.get_columns('doc_embedding')}
+    dialect = db.engine.dialect.name
+    changed = False
+    if 'chunk_index' not in columns:
+        int_type = 'INT' if dialect == 'mysql' else 'INTEGER'
+        db.session.execute(text(
+            f'ALTER TABLE doc_embedding ADD COLUMN chunk_index {int_type} NOT NULL DEFAULT 0'
+        ))
+        changed = True
+    if 'chunk_text' not in columns:
+        db.session.execute(text('ALTER TABLE doc_embedding ADD COLUMN chunk_text TEXT NULL'))
+        changed = True
+    if changed:
+        db.session.commit()
+
+    # 唯一键必须带上 chunk_index，否则同一文档的多个块会互相冲突。
+    # 注意：SQLAlchemy 定义的 UniqueConstraint 在部分方言里不会出现在 get_indexes，
+    # 所以这里同时合并 get_unique_constraints，避免误判后重复建键。
+    existing_names = ({idx['name'] for idx in insp.get_indexes('doc_embedding')}
+                      | {uk['name'] for uk in insp.get_unique_constraints('doc_embedding')})
+
+    if 'uk_doc_model' in existing_names:
+        if dialect == 'mysql':
+            db.session.execute(text('ALTER TABLE doc_embedding DROP INDEX uk_doc_model'))
+        else:
+            db.session.execute(text('DROP INDEX IF EXISTS uk_doc_model'))
+        db.session.commit()
+        changed = True
+
+    if 'uk_doc_chunk_model' not in existing_names:
+        if dialect == 'mysql':
+            db.session.execute(text(
+                'ALTER TABLE doc_embedding '
+                'ADD UNIQUE KEY uk_doc_chunk_model (doc_type, doc_id, chunk_index, model)'
+            ))
+        else:
+            db.session.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS uk_doc_chunk_model '
+                'ON doc_embedding (doc_type, doc_id, chunk_index, model)'
+            ))
+        db.session.commit()
+        changed = True
+    return changed
+
+
 def ensure_table():
     """
-    幂等建表，避免已有库需要手工迁移。
+    幂等建表 + 表结构迁移，避免已有库需要手工操作。
 
     注意：MySQL 在执行 DDL 后，同一连接上未提交的事务会报
     1412 Table definition has changed，因此这里先提交再建表。
@@ -286,51 +423,73 @@ def ensure_table():
     db.session.commit()
     DocEmbedding.__table__.create(bind=db.engine, checkfirst=True)
     db.session.commit()
+    if _migrate_to_chunk_schema():
+        logger.info('doc_embedding 已迁移到 chunk 级结构（新增 chunk_index/chunk_text）')
+        clear_matrix_cache()
     _READY_ENGINES.add(engine_id)
 
 
 def embed_documents(doc_type, items, force=False, batch_size=32, progress_cb=None):
     """
-    批量预计算文档向量
+    批量预计算文档向量（chunk 级）
+
     :param doc_type: case / knowledge
-    :param items: [(doc_id, text), ...]
+    :param items: [(doc_id, text), ...] 文档级文本，内部自动分块
     :param force: 忽略 text_hash 强制重算
-    :return: {'total': n, 'embedded': n, 'skipped': n}
+    :return: {'total': 文档数, 'chunks': 块数, 'embedded': 新增/更新块数, 'skipped': 跳过块数}
     """
     from app.models.embedding import DocEmbedding
 
     ensure_table()
     provider = get_provider()
     model = provider.model_key
-    stats = {'total': 0, 'embedded': 0, 'skipped': 0}
+    stats = {'total': 0, 'chunks': 0, 'embedded': 0, 'skipped': 0}
+
+    # 展开为 chunk 级待处理项
+    chunk_items = []
+    for doc_id, text in items:
+        stats['total'] += 1
+        chunks = split_into_chunks(text)
+        stats['chunks'] += len(chunks)
+        for chunk_index, chunk_text in enumerate(chunks):
+            chunk_items.append((doc_id, chunk_index, chunk_text))
 
     existing = {
-        row.doc_id: row.text_hash
+        (row.doc_id, row.chunk_index): row
         for row in DocEmbedding.query.filter_by(doc_type=doc_type, model=model).all()
     }
 
+    # 清理失效块（文档变短或重新分块后块数减少）
+    valid_keys = {(doc_id, chunk_index) for doc_id, chunk_index, _ in chunk_items}
+    stale_rows = [row for key, row in existing.items() if key not in valid_keys]
+    for row in stale_rows:
+        db.session.delete(row)
+    if stale_rows:
+        db.session.commit()
+
     pending = []
-    for doc_id, text in items:
-        stats['total'] += 1
-        digest = text_hash(text)
-        if not force and existing.get(doc_id) == digest:
+    for doc_id, chunk_index, chunk_text in chunk_items:
+        digest = text_hash(chunk_text)
+        row = existing.get((doc_id, chunk_index))
+        if not force and row is not None and row.text_hash == digest:
             stats['skipped'] += 1
             continue
-        pending.append((doc_id, text, digest))
+        pending.append((doc_id, chunk_index, chunk_text, digest))
 
     for start in range(0, len(pending), batch_size):
-        chunk = pending[start:start + batch_size]
-        vectors = provider.embed([text for _, text, _ in chunk])
-        for (doc_id, _text, digest), vector in zip(chunk, vectors):
-            row = DocEmbedding.query.filter_by(doc_type=doc_type, doc_id=doc_id, model=model).first()
+        batch = pending[start:start + batch_size]
+        vectors = provider.embed([chunk_text for _, _, chunk_text, _ in batch])
+        for (doc_id, chunk_index, chunk_text, digest), vector in zip(batch, vectors):
+            row = existing.get((doc_id, chunk_index))
             if row is None:
-                row = DocEmbedding(doc_type=doc_type, doc_id=doc_id, model=model)
+                row = DocEmbedding(doc_type=doc_type, doc_id=doc_id, chunk_index=chunk_index, model=model)
                 db.session.add(row)
+            row.chunk_text = chunk_text
             row.dim = len(vector)
             row.text_hash = digest
             row.vector = pack_vector(vector)
         db.session.commit()
-        stats['embedded'] += len(chunk)
+        stats['embedded'] += len(batch)
         if progress_cb:
             progress_cb(doc_type, stats['embedded'], len(pending))
 
@@ -339,7 +498,14 @@ def embed_documents(doc_type, items, force=False, batch_size=32, progress_cb=Non
 
 
 def load_cached(doc_type):
-    """读取某类文档的全部向量（带进程内矩阵缓存）"""
+    """
+    读取某类文档的全部块向量（带进程内矩阵缓存）
+
+    :return: (keys, matrix, texts)
+        keys   [(doc_id, chunk_index), ...]
+        matrix numpy float32 矩阵（行已 L2 归一化）
+        texts  与 keys 对齐的块原文
+    """
     from app.models.embedding import DocEmbedding
 
     ensure_table()
@@ -350,10 +516,11 @@ def load_cached(doc_type):
     with _MATRIX_LOCK:
         cached = _MATRIX_CACHE.get(key)
         if cached and now - cached['ts'] < MATRIX_CACHE_TTL:
-            return cached['ids'], cached['matrix']
+            return cached['keys'], cached['matrix'], cached['texts']
 
     rows = DocEmbedding.query.filter_by(doc_type=doc_type, model=model).all()
-    ids = [row.doc_id for row in rows]
+    keys = [(row.doc_id, row.chunk_index) for row in rows]
+    texts = [row.chunk_text or '' for row in rows]
     dims = {row.dim for row in rows} or {0}
 
     if not rows:
@@ -369,8 +536,8 @@ def load_cached(doc_type):
         matrix = [unpack_vector(row.vector) for row in rows]
 
     with _MATRIX_LOCK:
-        _MATRIX_CACHE[key] = {'ids': ids, 'matrix': matrix, 'ts': now}
-    return ids, matrix
+        _MATRIX_CACHE[key] = {'keys': keys, 'matrix': matrix, 'texts': texts, 'ts': now}
+    return keys, matrix, texts
 
 
 def _empty_matrix(dim):
@@ -385,8 +552,8 @@ def clear_matrix_cache():
 
 
 def matrix_size(doc_type):
-    ids, _matrix = load_cached(doc_type)
-    return len(ids)
+    keys, _matrix, _texts = load_cached(doc_type)
+    return len(keys)
 
 
 # ==================== 相似度计算 ====================
@@ -406,8 +573,12 @@ def cosine_against_matrix(query_vec, matrix):
 
 def semantic_query(query, doc_types=('case', 'knowledge'), top_n=4, threshold=None):
     """
-    语义召回入口
-    :return: [{'type': '判例'|'法律知识', 'id', 'title', 'content', 'similarity', ...}, ...]
+    语义召回入口（chunk 级检索 + 文档级去重）
+
+    同一文档的多个块可能同时命中，这里只保留最高分的块作为代表，
+    避免单个文档挤占上下文、降低来源多样性。
+
+    :return: [{'type': '判例'|'法律知识', 'id', 'chunk_index', 'title', 'content', 'similarity'}, ...]
     :raises EmbeddingError: provider 不可用或缓存为空
     """
     provider = get_provider()
@@ -415,50 +586,63 @@ def semantic_query(query, doc_types=('case', 'knowledge'), top_n=4, threshold=No
         else provider.embed([query])[0]
     min_score = resolve_threshold(threshold)
 
-    candidates = []
+    best = {}
     for doc_type in doc_types:
-        ids, matrix = load_cached(doc_type)
-        if not ids:
+        keys, matrix, texts = load_cached(doc_type)
+        if not keys:
             continue
-        if _np is None and len(ids) > PURE_PYTHON_MAX_DOCS:
+        if _np is None and len(keys) > PURE_PYTHON_MAX_DOCS:
             logger.warning('%s 向量数 %d 超过纯 Python 上限，仅检索前 %d 条',
-                           doc_type, len(ids), PURE_PYTHON_MAX_DOCS)
-            ids, matrix = ids[:PURE_PYTHON_MAX_DOCS], matrix[:PURE_PYTHON_MAX_DOCS]
+                           doc_type, len(keys), PURE_PYTHON_MAX_DOCS)
+            keys, matrix, texts = (keys[:PURE_PYTHON_MAX_DOCS],
+                                   matrix[:PURE_PYTHON_MAX_DOCS],
+                                   texts[:PURE_PYTHON_MAX_DOCS])
         scores = cosine_against_matrix(query_vec, matrix)
-        for doc_id, score in zip(ids, scores):
-            if score >= min_score:
-                candidates.append((doc_type, doc_id, float(score)))
+        for (doc_id, chunk_index), text, score in zip(keys, texts, scores):
+            if score < min_score:
+                continue
+            dedup_key = (doc_type, doc_id)
+            current = best.get(dedup_key)
+            if current is None or score > current['score']:
+                best[dedup_key] = {
+                    'doc_type': doc_type,
+                    'doc_id': doc_id,
+                    'chunk_index': chunk_index,
+                    'text': text,
+                    'score': float(score),
+                }
 
-    if not candidates:
+    if not best:
         return []
 
-    candidates.sort(key=lambda x: x[2], reverse=True)
-    candidates = candidates[:top_n]
-    return _hydrate(candidates)
+    ordered = sorted(best.values(), key=lambda item: item['score'], reverse=True)[:top_n]
+    return _hydrate(ordered)
 
 
 def _hydrate(candidates):
-    """把 (doc_type, doc_id, score) 补齐为可直接喂给 RAG 的结构"""
+    """把 chunk 级候选补齐为可直接喂给 RAG 的结构（content 为命中块原文）"""
     from app.models.case import LegalCase, LegalKnowledge
 
-    case_ids = [doc_id for doc_type, doc_id, _ in candidates if doc_type == 'case']
-    knowledge_ids = [doc_id for doc_type, doc_id, _ in candidates if doc_type == 'knowledge']
+    case_ids = [c['doc_id'] for c in candidates if c['doc_type'] == 'case']
+    knowledge_ids = [c['doc_id'] for c in candidates if c['doc_type'] == 'knowledge']
 
     case_map = {c.id: c for c in LegalCase.query.filter(LegalCase.id.in_(case_ids)).all()} if case_ids else {}
     knowledge_map = {k.id: k for k in LegalKnowledge.query.filter(LegalKnowledge.id.in_(knowledge_ids)).all()} \
         if knowledge_ids else {}
 
     results = []
-    for doc_type, doc_id, score in candidates:
+    for item in candidates:
+        doc_type, doc_id, score = item['doc_type'], item['doc_id'], item['score']
         if doc_type == 'case' and doc_id in case_map:
             case = case_map[doc_id]
             results.append({
                 'type': '判例',
                 'id': case.id,
+                'chunk_index': item['chunk_index'],
                 'title': case.title,
                 'case_number': case.case_number,
                 'case_type': case.case_type,
-                'content': (case.facts or '')[:500],
+                'content': item['text'],
                 'similarity': round(score, 4),
             })
         elif doc_type == 'knowledge' and doc_id in knowledge_map:
@@ -466,9 +650,10 @@ def _hydrate(candidates):
             results.append({
                 'type': '法律知识',
                 'id': knowledge.id,
+                'chunk_index': item['chunk_index'],
                 'title': knowledge.title,
                 'category': knowledge.category,
-                'content': (knowledge.content or '')[:500],
+                'content': item['text'],
                 'similarity': round(score, 4),
             })
     return results

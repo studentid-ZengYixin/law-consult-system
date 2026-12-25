@@ -40,15 +40,22 @@ def parse_args():
 
 def collect_items(doc_type, limit=0):
     """
-    取待向量化文本
-    说明：把标题拼进正文一起向量化，短查询更容易命中（标题通常是案由的高度概括）
+    取待向量化文本（文档级，分块在 embedding_service.split_into_chunks 内完成）
+
+    说明：
+        - 判例把标题 + 事实 + 判决结果一起作为源文本，判决结果里常含结论性表述，
+          对「类似案情会怎么判」这类提问有直接价值；
+        - 标题通常就是案由的高度概括，短查询更容易命中。
     """
     from app.models import LegalCase, LegalKnowledge
 
     if doc_type == 'case':
         query = LegalCase.query.order_by(LegalCase.id.asc())
         rows = query.limit(limit).all() if limit else query.all()
-        return [(row.id, f'{row.title}\n{row.facts or ""}') for row in rows]
+        return [
+            (row.id, f'{row.title}\n{row.facts or ""}\n{row.judgment or ""}')
+            for row in rows
+        ]
     if doc_type == 'knowledge':
         query = LegalKnowledge.query.order_by(LegalKnowledge.id.asc())
         rows = query.limit(limit).all() if limit else query.all()
@@ -77,13 +84,13 @@ def main():
             print('提示：local provider 为字符 n-gram 哈希向量（词法级），'
                   '如需神经语义向量请配置 EMBEDDING_PROVIDER=openai')
 
-        total = {'total': 0, 'embedded': 0, 'skipped': 0}
+        total = {'total': 0, 'chunks': 0, 'embedded': 0, 'skipped': 0}
         for doc_type in [t.strip() for t in args.doc_types.split(',') if t.strip()]:
             items = collect_items(doc_type, args.limit)
             if not items:
                 print(f'[{doc_type}] 无数据，跳过')
                 continue
-            print(f'[{doc_type}] 待处理 {len(items)} 条 ...')
+            print(f'[{doc_type}] 待处理 {len(items)} 篇文档 ...')
             stats = embed_documents(
                 doc_type, items,
                 force=args.force,
@@ -93,10 +100,12 @@ def main():
             print()
             for key in total:
                 total[key] += stats[key]
-            print(f'[{doc_type}] 完成：新增/更新 {stats["embedded"]}，跳过 {stats["skipped"]}，'
+            print(f'[{doc_type}] 完成：文档 {stats["total"]} 篇 / 切块 {stats["chunks"]} 个，'
+                  f'新增或更新 {stats["embedded"]}，跳过 {stats["skipped"]}，'
                   f'缓存总数 {matrix_size(doc_type)}')
 
     print(f'总耗时 {time.time() - started:.2f}s，'
+          f'文档={total["total"]} 块={total["chunks"]} '
           f'embedded={total["embedded"]} skipped={total["skipped"]}')
 
 

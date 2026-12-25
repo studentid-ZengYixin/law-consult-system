@@ -109,17 +109,23 @@ LLM_MODEL=deepseek-chat
 LLM_TIMEOUT=60
 
 # 向量化配置（RAG 检索用）
-# local = 本地 ngram 词法向量（零依赖、零成本，开箱可用）
-# openai = 任意 OpenAI 兼容 /embeddings 接口（如 bge-m3、text-embedding-3-small）
+# local = 本地 ngram 词法向量（零依赖、零成本，开箱可用，但属词法级）
+# openai = 任意 OpenAI 兼容 /embeddings 接口（生产配置 bge-m3）
 EMBEDDING_PROVIDER=local
 EMBEDDING_DIM=256
-# EMBEDDING_MODEL=bge-m3
-# EMBEDDING_BASE_URL=http://127.0.0.1:9997/v1
-# EMBEDDING_API_KEY=
+# 切换 bge-m3 示例（硅基流动，1024 维）：
+# EMBEDDING_PROVIDER=openai
+# EMBEDDING_DIM=1024
+# EMBEDDING_MODEL=BAAI/bge-m3
+# EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
+# EMBEDDING_API_KEY=sk-xxx
 
 # RAG 配置
+# 阈值不配则按 provider 默认：local 0.12 / 远程 0.5
 RAG_SIMILARITY_THRESHOLD=0.12
 RAG_MAX_CONTEXT=7
+RAG_ROUGH_TOP=20
+RAG_RRF_K=60
 
 # 安全配置（生产环境务必替换为随机值并注入，勿提交真实密钥）
 SECRET_KEY=随机值
@@ -523,31 +529,47 @@ return Response(generate_stream(), mimetype='text/event-stream')
 
 AI回复时会自动检索相关的判例和法律知识作为参考依据，提高回复的专业性和准确性。
 
-**检索流程：**
+**检索流程（chunk 级 + 混合召回 + RRF + 规则精排）：**
 1. 对用户提问做一次向量化（**只算 query 一次**，不再逐条调用远端接口）
-2. 与 `doc_embedding` 缓存表中已落库的文档向量做矩阵点积（numpy 加速，进程内矩阵缓存 TTL 300s）
-3. 相似度高于阈值的内容进入上下文
-4. 上下文 + 用户提问一起发给大模型
+2. 与 `doc_embedding` 缓存表中已落库的**块向量**做矩阵点积（numpy 加速，进程内矩阵缓存 TTL 300s）
+3. 同时用 ngram FULLTEXT 做关键词召回，两路各取 top20（`RAG_ROUGH_TOP`）
+4. **RRF 倒数排名融合**：`score = Σ 1/(60 + rank)`，只比排名不比原始分数，规避「余弦 vs 全文分数」不同源的问题
+5. **规则特征精排**：RRF 分 / query 覆盖率 / 标题命中 / 长度惩罚线性加权，取前 7 条
+6. 上下文 + 用户提问一起发给大模型
+
+> 为什么必须 RRF：语义分是余弦（local 实测 0.19~0.60），全文分被饱和函数映射到 0.5~0.9，
+> 直接比较会让全文条目系统性压过语义条目。旧实现按分数混排 + 去重保留先出现项，
+> 实测融合后 MRR 从单路 0.97 掉到 0.61，改 RRF 后恢复。
 
 **检索配置：**
 - `EMBEDDING_PROVIDER` / `EMBEDDING_DIM`: 向量化实现与维度
 - `RAG_SIMILARITY_THRESHOLD`: 相似度阈值（不配则按 provider 默认：local 0.12 / 远程 0.5）
-- `RAG_MAX_CONTEXT`: 最大引用数量，默认 7 条
+- `RAG_MAX_CONTEXT`: 最大引用数量，默认 7 条（召回率报 Hit@7 即与此对齐）
+- `RAG_ROUGH_TOP`: 精排前候选池大小，默认 20
+- `RAG_RRF_K`: RRF 平滑常数，默认 60
 
-**向量缓存（`doc_embedding` 表）：**
+**向量缓存（`doc_embedding` 表，chunk 级）：**
 
 | 字段 | 说明 |
 |------|------|
-| `doc_type` / `doc_id` | 文档类型（case / knowledge）与主键 |
+| `doc_type` / `doc_id` / `chunk_index` | 文档类型（case / knowledge）、主键、文档内块序号 |
+| `chunk_text` | 块原文，命中后直接用于构造上下文，不回查业务表截断 |
 | `model` / `dim` | 产生向量的模型标识与维度，换模型即互不干扰 |
-| `text_hash` | 文本指纹，内容没变则跳过重建（增量更新） |
+| `text_hash` | 块文本指纹，内容没变则跳过重建（增量更新） |
 | `vector` | float32 二进制向量（BLOB） |
+
+唯一键 `(doc_type, doc_id, chunk_index, model)`。表结构从文档级升级到 chunk 级时做了幂等迁移（自动补列、替换唯一键，不破坏已有库）。
+
+**自适应分块：** 文档不超过 400 字整篇作为一块；长文档按段落切、超长段落再按句末标点切，相邻块保留 50 字重叠。判例的事实描述多为百字级，因此大多保持单块，避免切碎语义。
 
 **离线构建：**
 ```bash
-python scripts/build_embeddings.py --doc-types case,knowledge
+python scripts/build_embeddings.py --force --doc-types case,knowledge
 ```
-真实库实测：119 条文档（49 判例 + 70 知识）构建耗时 **0.29~0.34s**，二次执行全部命中断点续跑。
+真实库实测：119 篇文档 → **213 块**（判例 49 篇全部单块、知识 70 篇切成 164 块）；
+本地哈希 provider 构建 0.64s，bge-m3 远程构建 10.9s；二次执行按 `text_hash` 全部跳过。
+
+**评测：** `scripts/eval_rag.py`，合成集 98 条 + 真人问法 20 条，输出 `docs/RAG召回评测.md`。
 
 **相似度算法说明（两套，用途不同，勿混淆）：**
 
